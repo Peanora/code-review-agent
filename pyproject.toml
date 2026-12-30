@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "code-review-agent"
-version = "0.2.0"
+version = "2.0.0"
 description = "A small tool-using code review agent for Software Engineering Homework 1"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,4 +18,4 @@ where = ["."]
 include = ["code_review_agent*"]
 
 [tool.setuptools.package-data]
-code_review_agent = ["static/*.html"]
+code_review_agent = ["static/*.html", "static/*.css", "static/*.js"]

@@ -1,108 +1,54 @@
-# 代码审查 Agent
+# Code Review Agent
 
-一个基于 DeepSeek 的本地代码审查工具。模型会根据审查要求自主读取、搜索工作区中的代码，并生成 Markdown 格式的审查报告。
+软件工程 Homework 1 升级版。输入审查要求，Agent 通过受控只读工具链检索代码、追踪跨文件引用或聚焦 Git 变更，并由本地证据核验器把每一条核对过的引文标在源码旁。修改文件后，可用同一范围增量复审并导出 Markdown 报告。
 
-项目提供 Web 和命令行两种使用方式。所有代码工具均为只读，不会修改或执行被审查项目。
+## 先体验完整流程
 
-## 功能
-
-- 使用 DeepSeek 完成代码分析
-- 支持目录扫描、文件读取和代码搜索
-- 支持 Web 页面、单次命令和多轮交互
-- 保留最近三轮对话上下文
-- 提供超时、重试和结构化错误信息
-- 限制可访问目录、文件类型、文件大小和读取行数
-- 提供无需 API Key 的离线演示模式
-
-## 环境
-
-- Python 3.10 或更高版本
-- DeepSeek API Key，离线演示模式不需要
-
-项目运行时不依赖第三方 Python 包。
-
-## 快速开始
-
-复制配置模板：
+Windows 需要 Python 3.10+ 及 Python Launcher（`py`）。项目仅使用 Python 标准库。解压后双击 **离线体验.bat**，浏览器自动打开 Mini Store，首次扫描无须密钥。其他系统在项目根目录执行以下命令（将 `py -3` 换成 `python3` 即可）：
 
 ```powershell
-Copy-Item .env.example .env
+py -3 -B -m code_review_agent --demo --web --port 0 --open-browser --workspace examples/mini_store
 ```
 
-打开 `.env`，填写自己的 DeepSeek API Key：
+1. 点击右侧高风险问题，定位到 `store/pricing.py` 第 11 行，查看原文、跨文件引用点（如 `tests/` 调用位置）、影响和修复建议。
+2. 点击左下角的 **Agent 轨迹**，检查实际执行的只读工具链（`list_files` → `read_file` → `find_references`）。
+3. 在示例副本中将 `discount = eval(formula)` 改成 `discount = Decimal(formula)`，保存并刷新文件，过期批注会自动隐藏。
+4. 点击 **增量复审**，重新读取 1 个变更文件、沿用 6 个未变文件，问题由 4 项变为 3 项；在「复审变化」与「历史记录」中对照前后报告。
+5. 在「审查设置」中可选择单文件或勾选 **仅审查 Git 变更文件（Diff 模式）**，也可点击 **导出报告** 保存 Markdown。
 
-```text
-DEEPSEEK_API_KEY=你的DeepSeek密钥
-```
+将自己的项目文件夹拖到 **离线体验.bat** 可直接做本地 Python AST 审查。示例包含刻意保留的缺陷，请勿用不可信输入运行示例。
 
-`.env` 只保存在本地，并已被 Git 忽略。不要把自己的 API Key 分享给其他人。
+## 使用 DeepSeek 或兼容接口
 
-### Web 界面
-
-直接双击项目根目录中的 `启动Web界面.bat`，浏览器会自动打开：
-
-```text
-http://127.0.0.1:8000
-```
-
-默认工作区是本项目。要审查其他项目，可以把目标项目文件夹拖到 `启动Web界面.bat` 上。
-
-也可以手动启动：
+在项目根目录复制配置模板（已有 `.env` 时保留原配置），填写自己的密钥并核对服务地址、可用模型与思考模式参数：
 
 ```powershell
-py -3 -m code_review_agent --web --open-browser --workspace .
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-### 命令行
-
-执行一次审查：
+将项目文件夹拖到 **启动Web界面.bat**，或运行命令行：
 
 ```powershell
-py -3 -m code_review_agent --workspace "待审查项目目录" --request "重点检查安全问题和异常处理" --verbose
+py -3 -B -m code_review_agent --web --open-browser --workspace "待审项目路径"
+py -3 -B -m code_review_agent --workspace "待审项目路径" --request "检查金额计算的边界条件" --verbose
+py -3 -B -m code_review_agent --workspace "待审项目路径" --diff --verbose
+py -3 -B -m code_review_agent --demo --workspace examples/mini_store
 ```
 
-进入多轮交互模式：
+交互模式支持 `:diff`（仅审查 Git 变更）、`:recheck`（增量复审）、`:reset`（清空记忆）与 `:quit`。确认调用在线模型后，会将审查请求、历史摘要和工具返回的代码片段发送给所配服务，可能产生费用；提交作业包时切勿包含 `.env`。
+
+## 使用边界
+
+- 本机单用户服务。浏览器标签共享内存会话，最多保留最近 10 份报告，关闭服务后清空。
+- 目录最多列 500 个文本文件；每轮计划最多 80 个离线 Python 文件或 40 个模型文件，快照上限 200 万字符，单文件上限 300 KB。
+- 仅验证引用的源码行真实存在，不执行待审程序，也不替代单元测试。离线引擎覆盖 `PY001`–`PY009`（`eval`/`exec`、裸 `except`、可变默认参数、未保护除零、Shell 命令注入、不安全反序列化、SQL 字符串拼接、未用 `with` 的文件句柄、疑似硬编码凭据）及跨文件引用追踪；复杂跨函数数据流仍需人工或在线模型复核。
+- 本地 Git 可选。`git_changed_files` 与 `git_diff` 仅对本地 Git 仓库生效，非 Git 目录不影响其他只读工具。
+
+## 测试与设计
 
 ```powershell
-py -3 -m code_review_agent --workspace "待审查项目目录"
+py -3 -B -m unittest discover -s tests -v
 ```
 
-交互模式支持 `:reset` 清空记忆、`:quit` 退出。
-
-### 离线演示
-
-没有 API Key 时可以运行：
-
-```powershell
-py -3 -m code_review_agent --demo --web --open-browser --workspace .
-```
-
-离线模式会真实调用本地工具，但只使用固定规则生成报告，不代表 DeepSeek 的完整分析能力。
-
-## 工作流程
-
-```text
-用户请求 → DeepSeek 决定调用工具 → Agent 读取或搜索代码
-        → 工具结果返回 DeepSeek → 生成审查报告
-```
-
-核心代码位于 `code_review_agent/`：
-
-- `agent.py`：Agent 循环和会话记忆
-- `llm.py`：DeepSeek 接口和离线客户端
-- `tools.py`：只读代码工具和路径隔离
-- `web.py`：本地 Web 服务
-- `static/index.html`：浏览器页面
-
-## 测试
-
-```powershell
-py -3 -m unittest discover -s tests -v
-```
-
-## 限制
-
-- 真实模式需要可用的 DeepSeek 账户和余额。
-- 搜索工具只支持普通字符串搜索，不支持正则表达式和语法树分析。
-- 单个文件默认不超过 300 KB，每次最多读取 400 行。
-- Web 服务一次只执行一个 Agent 任务。
+- [设计说明](Design.md)：Agent 架构、7 项只读工具、证据核验、Git Diff 模式与增量复审设计。
+- [验证记录](Verification.md)：V1 与当前版对照实验、自动化测试覆盖与未验证边界。

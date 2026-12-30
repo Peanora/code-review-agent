@@ -36,6 +36,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="一次任务允许的最大模型决策轮数，默认为 8。",
     )
     parser.add_argument(
+        "--diff",
+        action="store_true",
+        help="仅审查工作区相对 Git HEAD 发生变更的文件。",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="在报告后显示本次调用过的工具名称。",
@@ -81,8 +86,6 @@ def load_env_file(path: Path) -> None:
 def create_agent(args: argparse.Namespace) -> CodeReviewAgent:
     workspace = Path(args.workspace).expanduser().resolve()
     load_env_file(Path.cwd() / ".env")
-    if workspace != Path.cwd().resolve():
-        load_env_file(workspace / ".env")
 
     tools = ToolRegistry(workspace)
     if args.demo:
@@ -118,8 +121,15 @@ def create_agent(args: argparse.Namespace) -> CodeReviewAgent:
     return CodeReviewAgent(client=client, tools=tools, max_steps=args.max_steps)
 
 
-def print_result(agent: CodeReviewAgent, request: str, verbose: bool) -> None:
-    result = agent.run(request)
+def print_result(
+    agent: CodeReviewAgent,
+    request: str,
+    verbose: bool,
+    *,
+    incremental: bool = False,
+    diff_only: bool = False,
+) -> None:
+    result = agent.run(request, incremental=incremental, diff_only=diff_only)
     print()
     print(result.report)
     if verbose:
@@ -128,7 +138,9 @@ def print_result(agent: CodeReviewAgent, request: str, verbose: bool) -> None:
 
 
 def interactive_loop(agent: CodeReviewAgent, verbose: bool) -> None:
-    print("代码审查 Agent 已启动。输入审查要求，或输入 :quit 退出、:reset 清空记忆。")
+    print(
+        "代码审查 Agent 已启动。输入审查要求，或输入 :diff 审查 Git 变更、:recheck 复审、:quit 退出、:reset 清空记忆。"
+    )
     while True:
         try:
             request = input("\n你> ").strip()
@@ -144,7 +156,20 @@ def interactive_loop(agent: CodeReviewAgent, verbose: bool) -> None:
             print("会话记忆已清空。")
             continue
         try:
-            print_result(agent, request, verbose)
+            if request.lower() == ":recheck":
+                if not agent.last:
+                    raise AgentError("请先完成一次审查。")
+                print_result(
+                    agent,
+                    agent.last["request"],
+                    verbose,
+                    incremental=True,
+                    diff_only=bool(agent.last.get("diff_only", False)),
+                )
+            elif request.lower() == ":diff":
+                print_result(agent, "审查当前 Git 变更文件中的缺陷、边界条件与风险", verbose, diff_only=True)
+            else:
+                print_result(agent, request, verbose)
         except (AgentError, LLMError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
 
@@ -166,7 +191,9 @@ def main(argv: list[str] | None = None) -> int:
                 open_browser=args.open_browser,
             )
         elif args.request:
-            print_result(agent, args.request, args.verbose)
+            print_result(agent, args.request, args.verbose, diff_only=args.diff)
+        elif args.diff:
+            print_result(agent, "审查当前 Git 变更文件中的缺陷、边界条件与风险", args.verbose, diff_only=True)
         else:
             interactive_loop(agent, args.verbose)
         return 0

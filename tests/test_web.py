@@ -61,7 +61,7 @@ class WebServerTests(unittest.TestCase):
         with urllib.request.urlopen(f"{self.base_url}/", timeout=3) as response:
             body = response.read().decode("utf-8")
         self.assertEqual(response.status, 200)
-        self.assertIn("代码审查 Agent", body)
+        self.assertIn("Code Review Agent", body)
         self.assertIn("/api/review", body)
         self.assertIn("function renderMarkdown", body)
         self.assertNotIn("report.innerHTML", body)

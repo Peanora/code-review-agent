@@ -8,11 +8,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .agent import AgentError, CodeReviewAgent
+from .evidence import digest
 from .llm import LLMError
-
 
 MAX_REQUEST_BYTES = 16_384
 MAX_REQUEST_CHARACTERS = 4_000
@@ -25,25 +25,74 @@ class ReviewWebApp:
     def __init__(self, agent: CodeReviewAgent) -> None:
         self.agent = agent
         self._agent_lock = threading.Lock()
-        self.index_html = INDEX_PATH.read_bytes()
+        template = INDEX_PATH.read_text(encoding="utf-8")
+        for name in ("app.js", "style.css"):
+            template = template.replace(
+                "{{" + name + "}}", INDEX_PATH.with_name(name).read_text(encoding="utf-8")
+            )
+        self.index_html = template.encode()
+        self.history = []
+        self.progress = []
 
-    def review(self, request: object) -> dict[str, Any]:
+    def state(self) -> dict[str, Any]:
+        listing = self.agent.tools.list_files(max_results=500)
+        git_changes = self.agent.tools.git_changed_files()
+        return dict(
+            ok=True,
+            name=self.agent.tools.workspace.name,
+            offline=self.agent.offline,
+            engine=self.agent.engine,
+            git_repo=git_changes["is_git_repo"],
+            changed_files=git_changes["files"],
+            history=self.history,
+            **listing,
+        )
+
+    def source(self, path):
+        text = self.agent.tools.source(path)
+        return {"ok": True, "text": text, "hash": digest(text)}
+
+    def update_progress(self, events):
+        self.progress = events
+
+    def review(
+        self,
+        request: object,
+        target: str = "",
+        incremental: bool = False,
+        diff_only: bool = False,
+    ) -> dict[str, Any]:
         if not isinstance(request, str) or not request.strip():
             raise ValueError("审查要求不能为空。")
         normalized = request.strip()
         if len(normalized) > MAX_REQUEST_CHARACTERS:
             raise ValueError(f"审查要求不能超过 {MAX_REQUEST_CHARACTERS} 个字符。")
-        with self._agent_lock:
-            result = self.agent.run(normalized)
-        return {
-            "ok": True,
-            "report": result.report,
-            "tool_steps": list(result.tool_steps),
-        }
+        if not isinstance(target, str) or not isinstance(incremental, bool) or not isinstance(diff_only, bool):
+            raise TypeError("审查范围参数无效。")
+        if not self._agent_lock.acquire(blocking=False):
+            raise ValueError("已有任务进行中。")
+        try:
+            self.progress = []
+            result = self.agent.run(
+                normalized,
+                target=target,
+                incremental=incremental,
+                diff_only=diff_only,
+                notify=self.update_progress,
+            )
+            item = dict(
+                ok=True, report=result.report, tool_steps=list(result.tool_steps), **result.data
+            )
+            self.history = [item, *self.history[:9]]
+            return item
+        finally:
+            self._agent_lock.release()
 
     def reset(self) -> dict[str, Any]:
         with self._agent_lock:
             self.agent.reset_memory()
+            self.history = []
+            self.progress = []
         return {"ok": True, "message": "会话记忆已清空。"}
 
 
@@ -54,9 +103,24 @@ class ReviewHTTPServer(ThreadingHTTPServer):
 
 def create_handler(app: ReviewWebApp):
     class ReviewRequestHandler(BaseHTTPRequestHandler):
-        server_version = "CodeReviewAgent/0.2"
+        server_version = "CodeReviewAgent/2.0"
+
+        def allowed(self):
+            host = self.headers.get("Host", "")
+            address, port = self.server.server_address[:2]
+            if host not in {f"{name}:{port}" for name in ("localhost", "127.0.0.1", address)} or (
+                self.headers.get("Origin") not in (None, "http://" + host)
+                or self.headers.get("Sec-Fetch-Site") == "cross-site"
+            ):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN, {"ok": False, "error": "请从本地工作台访问。"}
+                )
+                return False
+            return True
 
         def do_GET(self) -> None:
+            if not self.allowed():
+                return
             path = urlparse(self.path).path
             if path == "/":
                 self._send_bytes(
@@ -64,6 +128,19 @@ def create_handler(app: ReviewWebApp):
                     app.index_html,
                     "text/html; charset=utf-8",
                 )
+                return
+            if path == "/api/state":
+                self._send_json(HTTPStatus.OK, app.state())
+                return
+            if path == "/api/progress":
+                self._send_json(HTTPStatus.OK, {"ok": True, "events": app.progress})
+                return
+            if path == "/api/source":
+                try:
+                    query = parse_qs(urlparse(self.path).query)
+                    self._send_json(HTTPStatus.OK, app.source(query.get("path", [""])[0]))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
             if path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"ok": True, "status": "ready"})
@@ -74,11 +151,18 @@ def create_handler(app: ReviewWebApp):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "页面不存在。"})
 
         def do_POST(self) -> None:
+            if not self.allowed():
+                return
             path = urlparse(self.path).path
             try:
                 if path == "/api/review":
                     payload = self._read_json()
-                    result = app.review(payload.get("request"))
+                    result = app.review(
+                        payload.get("request"),
+                        payload.get("target", ""),
+                        payload.get("incremental", False),
+                        payload.get("diff_only", False),
+                    )
                     self._send_json(HTTPStatus.OK, result)
                     return
                 if path == "/api/reset":
@@ -89,12 +173,12 @@ def create_handler(app: ReviewWebApp):
                     HTTPStatus.NOT_FOUND,
                     {"ok": False, "error": "接口不存在。"},
                 )
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
                     {"ok": False, "error": str(exc)},
                 )
-            except (AgentError, LLMError) as exc:
+            except (AgentError, LLMError, OSError) as exc:
                 self._send_json(
                     HTTPStatus.BAD_GATEWAY,
                     {"ok": False, "error": str(exc)},
@@ -125,7 +209,7 @@ def create_handler(app: ReviewWebApp):
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise ValueError("请求体不是有效的 UTF-8 JSON。") from exc
             if not isinstance(payload, dict):
-                raise ValueError("请求体必须是 JSON 对象。")
+                raise TypeError("请求体必须是 JSON 对象。")
             return payload
 
         def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
@@ -142,17 +226,19 @@ def create_handler(app: ReviewWebApp):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+            )
             self.end_headers()
             if body:
                 self.wfile.write(body)
 
         def log_message(self, format_string: str, *args: Any) -> None:
-            sys.stderr.write(
-                f"[web] {self.address_string()} - {format_string % args}\n"
-            )
+            sys.stderr.write(f"[web] {self.address_string()} - {format_string % args}\n")
 
     return ReviewRequestHandler
 
